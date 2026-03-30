@@ -289,7 +289,17 @@ class FSDPCheckpointManager(BaseCheckpointManager):
             # If we have a custom model, we copy the file defining it in the folder and set the attributes so it can be
             # loaded from the Hub.
             if hasattr(model_config, "auto_map"):
-                custom_object_save(unwrap_model, hf_config_tokenizer_path, config=model_config)
+                try:
+                    custom_object_save(unwrap_model, hf_config_tokenizer_path, config=model_config)
+                except FileNotFoundError as e:
+                    # peft>=0.18 has tuners as a package dir, not tuners.py,
+                    # which causes transformers' get_relative_imports to fail
+                    log_with_rank(
+                        f"Skipping custom_object_save due to: {e}",
+                        rank=self.rank,
+                        logger=logger,
+                        log_only_rank_0=True,
+                    )
 
             # Also save runtime FSDP config
             fsdp_config_path = os.path.join(local_path, "fsdp_config.json")

@@ -238,6 +238,11 @@ def compute_advantage(
             index=data.non_tensor_batch["uid"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
         )
+        # Clip GRPO advantages to [-C, C] to limit extreme reward signals
+        adv_clip_max = config.get("adv_clip_max", None) if config is not None else None
+        if adv_clip_max is not None:
+            advantages = torch.clamp(advantages, -adv_clip_max, adv_clip_max)
+            returns = torch.clamp(returns, -adv_clip_max, adv_clip_max)
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
     else:
@@ -987,10 +992,11 @@ class RayPPOTrainer:
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+        if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True) and self.global_steps == 0:
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
+            val_metrics["training/global_step"] = self.global_steps
             logger.log(data=val_metrics, step=self.global_steps)
             if self.config.trainer.get("val_only", False):
                 return
@@ -1006,6 +1012,23 @@ class RayPPOTrainer:
         self.global_steps += 1
         last_val_metrics = None
         self.max_steps_duration = 0
+
+        # Track cumulative GPU hours across steps (resume-aware)
+        _cumulative_gpu_hours = 0.0
+        if self.global_steps > 1:
+            # Resuming from checkpoint — recover cumulative GPU hours from wandb
+            try:
+                import wandb
+                if wandb.run is not None:
+                    hist = wandb.run.history(keys=["perf/gpu_hours"], pandas=False)
+                    if hist:
+                        last_val = max((row["perf/gpu_hours"] for row in hist if "perf/gpu_hours" in row), default=0.0)
+                        _cumulative_gpu_hours = last_val
+                        print(f"[gpu_hours] Resumed cumulative GPU hours from wandb: {_cumulative_gpu_hours:.4f}")
+                    else:
+                        print(f"[gpu_hours] No previous gpu_hours in wandb history, starting from 0")
+            except Exception as e:
+                print(f"[gpu_hours] Could not recover from wandb ({e}), starting from 0")
 
         prev_step_profile = False
         curr_step_profile = (
@@ -1256,6 +1279,10 @@ class RayPPOTrainer:
                 # TODO: implement actual tflpo and theoretical tflpo
                 n_gpus = self.resource_pool_manager.get_n_gpus()
                 metrics.update(compute_throughout_metrics(batch=batch, timing_raw=timing_raw, n_gpus=n_gpus))
+                # Track cumulative GPU hours
+                step_seconds = timing_raw.get("step", 0.0)
+                _cumulative_gpu_hours += step_seconds * n_gpus / 3600.0
+                metrics["perf/gpu_hours"] = _cumulative_gpu_hours
                 # Note: mismatch metrics (KL, PPL, etc.) are collected at line 1179 after advantage computation
 
                 # this is experimental and may be changed/removed in the future in favor of a general-purpose one

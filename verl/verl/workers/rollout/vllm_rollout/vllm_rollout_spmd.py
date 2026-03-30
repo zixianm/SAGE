@@ -75,10 +75,9 @@ from vllm.model_executor.models.registry import _MULTIMODAL_MODELS
 from vllm.multimodal.video import VideoLoader, VIDEO_LOADER_REGISTRY
 
 try:
-    from sage.src.models.molmo2.vllm.modeling import VideoMolmo2ForConditionalGeneration as Molmo2ForConditionalGeneration
+    from sage.src.models.molmo2.vllm.modeling import ImageMolmo2ForConditionalGeneration as Molmo2ForConditionalGeneration
     ModelRegistry.register_model("Molmo2ForConditionalGeneration", Molmo2ForConditionalGeneration)
     _MULTIMODAL_MODELS["Molmo2ForConditionalGeneration"] = ("molmo2", "Molmo2ForConditionalGeneration")
-    os.environ["VLLM_USE_V1"] = "0"
     os.environ["VLLM_VIDEO_LOADER_BACKEND"] = "molmo2"
 except:
     print("Import error: Molmo2ForConditionalGeneration not found")
@@ -88,7 +87,6 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 IS_MOLMO2 = os.environ.get("IS_MOLMO2", "False")
 IS_MOLMO2 = IS_MOLMO2.lower() == "true"
-
 
 
 @VIDEO_LOADER_REGISTRY.register("molmo2")

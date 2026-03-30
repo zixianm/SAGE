@@ -78,8 +78,11 @@ class NaiveRewardManager(AbstractRewardManager):
             prompt_str = self.tokenizer.decode(valid_prompt_ids, skip_special_tokens=True)
             response_str = self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)
 
-            ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
-            data_source = data_item.non_tensor_batch[self.reward_fn_key]
+            reward_model_data = data_item.non_tensor_batch.get("reward_model", {})
+            if reward_model_data is None:
+                reward_model_data = {}
+            ground_truth = reward_model_data.get("ground_truth", "")
+            data_source = data_item.non_tensor_batch.get(self.reward_fn_key, "unknown")
             extra_info = data_item.non_tensor_batch.get("extra_info", {})
             num_turns = data_item.non_tensor_batch.get("__num_turns__", None)
             rollout_reward_scores = data_item.non_tensor_batch.get("reward_scores", {})

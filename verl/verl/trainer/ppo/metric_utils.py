@@ -442,6 +442,7 @@ def process_validation_metrics(
                 metric = {}
                 n_resps = len(var_vals)
                 metric[f"mean@{n_resps}"] = np.mean(var_vals)
+                metric["mean@1"] = np.mean(var_vals)  # mean@1 == mean@N (unbiased)
 
                 if n_resps > 1:
                     metric[f"std@{n_resps}"] = np.std(var_vals)
@@ -450,6 +451,11 @@ def process_validation_metrics(
                     n = 2
                     while n < n_resps:
                         ns.append(n)
+                        # Compute mean@n via bootstrap (expected mean of random n-subsets)
+                        [(mean_n_mean, _)] = bootstrap_metric(
+                            data=var_vals, subset_size=n, reduce_fns=[np.mean], seed=seed
+                        )
+                        metric[f"mean@{n}"] = mean_n_mean
                         n *= 2
                     ns.append(n_resps)
 

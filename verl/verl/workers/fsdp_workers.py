@@ -483,8 +483,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # TODO: add transformer policy
         # We force reference policy to use CPUOffload to save memory.
-        # We force turn off CPUOffload for actor because it causes incorrect results when using grad accumulation
-        cpu_offload = None if role == "actor" else CPUOffload(offload_params=True)
+        # For actor, use CPUOffload if offload_policy is explicitly set (needed for single-GPU setups)
+        if role == "actor":
+            cpu_offload = CPUOffload(offload_params=True) if fsdp_config.get("offload_policy", False) else None
+        else:
+            cpu_offload = CPUOffload(offload_params=True)
         fsdp_strategy = self.config.actor.strategy
         if fsdp_strategy == "fsdp":
             actor_module_fsdp = FSDP(
@@ -509,8 +512,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 cpu_offload = CPUOffloadPolicy(pin_memory=True)
                 self._is_offload_param = False
                 self._is_offload_optimizer = False
+            elif role != "actor" and getattr(fsdp_config, 'param_offload', True):
+                cpu_offload = CPUOffloadPolicy(pin_memory=True)
             else:
-                cpu_offload = None if role == "actor" else CPUOffloadPolicy(pin_memory=True)
+                cpu_offload = None
 
             fsdp_kwargs = {
                 "mesh": fsdp_mesh,

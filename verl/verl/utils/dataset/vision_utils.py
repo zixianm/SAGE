@@ -18,11 +18,23 @@ from typing import Optional
 import torch
 from PIL import Image
 from sage.src.models.qwen_vl.vision_process import fetch_image
-from sage.src.models.qwen_vl.vision_process import fetch_video, _load_video_inputs, _save_video_inputs
+try:
+    from sage.src.models.qwen_vl.vision_process import fetch_video, _load_video_inputs, _save_video_inputs
+except ImportError:
+    from sage.src.models.qwen_vl.vision_process import fetch_video
 
-def process_image(image: dict | Image.Image) -> Image.Image:
+    def _load_video_inputs(video_path):
+        return None
+
+    def _save_video_inputs(video_inputs, video_kwargs, video_path):
+        pass
+
+def process_image(image: dict | Image.Image | str) -> Image.Image:
     if isinstance(image, Image.Image):
         return image.convert("RGB")
+
+    if isinstance(image, str):
+        return Image.open(image).convert("RGB")
 
     if "bytes" in image:
         assert "image" not in image, "Cannot have both `bytes` and `image`"

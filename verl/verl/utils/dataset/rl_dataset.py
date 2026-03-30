@@ -157,9 +157,12 @@ class RLHFDataset(Dataset):
                     raw_prompt = self.processor.apply_chat_template(
                         messages, add_generation_prompt=True, tokenize=False, **self.apply_chat_template_kwargs
                     )
+                    raw_images = doc.get(image_key)
+                    if raw_images and isinstance(raw_images, str):
+                        raw_images = [raw_images]
                     images = (
-                        [process_image(image) for image in doc[image_key]]
-                        if image_key in doc and doc[image_key]
+                        [process_image(image) for image in raw_images]
+                        if raw_images
                         else None
                     )
                     videos = (
@@ -203,21 +206,55 @@ class RLHFDataset(Dataset):
     def _build_messages(self, example: dict):
         messages: list = example.pop(self.prompt_key)
 
-        if self.image_key in example or self.video_key in example:
-            for message in messages:
-                content = message["content"]
-                content_list = []
-                segments = re.split("(<image>|<video>)", content)
-                segments = [item for item in segments if item != ""]
-                for segment in segments:
-                    if segment == "<image>":
-                        content_list.append({"type": "image"})
-                    elif segment == "<video>":
-                        content_list.append({"type": "video"})
-                    else:
-                        content_list.append({"type": "text", "text": segment})
+        has_images = self.image_key in example and example[self.image_key]
+        has_videos = self.video_key in example and example[self.video_key]
 
-                message["content"] = content_list
+        if has_images or has_videos:
+            # Check if any message content already contains <image> or <video> tags
+            all_content = " ".join(m["content"] for m in messages if isinstance(m.get("content"), str))
+            has_image_tag = "<image>" in all_content
+            has_video_tag = "<video>" in all_content
+
+            if has_image_tag or has_video_tag:
+                # Split content on <image>/<video> tags and convert to multimodal content list
+                for message in messages:
+                    content = message["content"]
+                    if isinstance(content, str):
+                        content_list = []
+                        segments = re.split("(<image>|<video>)", content)
+                        segments = [item for item in segments if item != ""]
+                        for segment in segments:
+                            if segment == "<image>":
+                                content_list.append({"type": "image"})
+                            elif segment == "<video>":
+                                content_list.append({"type": "video"})
+                            else:
+                                content_list.append({"type": "text", "text": segment})
+                        message["content"] = content_list
+            else:
+                # No explicit image/video tags in messages but images/videos exist in the data.
+                # Prepend image/video entries to the first user message.
+                for message in messages:
+                    if message.get("role") == "user":
+                        content = message["content"]
+                        content_list = []
+                        if has_images:
+                            # Add one image entry per image
+                            img_data = example.get(self.image_key)
+                            n_images = 1 if isinstance(img_data, str) else len(img_data)
+                            for _ in range(n_images):
+                                content_list.append({"type": "image"})
+                        if has_videos:
+                            vid_data = example.get(self.video_key)
+                            n_videos = 1 if isinstance(vid_data, str) else len(vid_data)
+                            for _ in range(n_videos):
+                                content_list.append({"type": "video"})
+                        if isinstance(content, str):
+                            content_list.append({"type": "text", "text": content})
+                        elif isinstance(content, list):
+                            content_list.extend(content)
+                        message["content"] = content_list
+                        break  # Only modify the first user message
 
         return messages
 
@@ -226,6 +263,18 @@ class RLHFDataset(Dataset):
         Note that we also return the raw_input_ids so that it can be combined with other chat template
         """
         row_dict: dict = self.dataframe[item]
+        # Preserve original prompt text in extra_info before _build_messages pops it
+        if self.prompt_key in row_dict:
+            prompt_msgs = row_dict[self.prompt_key]
+            if isinstance(prompt_msgs, (list, tuple)):
+                # Extract user message text from chat-template format
+                user_texts = [m["content"] for m in prompt_msgs if isinstance(m, dict) and m.get("role") == "user"]
+                prompt_text = " ".join(user_texts) if user_texts else ""
+            else:
+                prompt_text = str(prompt_msgs)
+            if "extra_info" not in row_dict or row_dict["extra_info"] is None:
+                row_dict["extra_info"] = {}
+            row_dict["extra_info"]["prompt"] = prompt_text
         messages = self._build_messages(row_dict)
         model_inputs = {}
 
@@ -239,7 +288,14 @@ class RLHFDataset(Dataset):
 
             images = None
             row_dict_images = row_dict.pop(self.image_key, None)
+            # Preserve original image path(s) in extra_info for reward functions
             if row_dict_images:
+                if "extra_info" not in row_dict or row_dict["extra_info"] is None:
+                    row_dict["extra_info"] = {}
+                row_dict["extra_info"]["image"] = row_dict_images
+            if row_dict_images:
+                if isinstance(row_dict_images, str):
+                    row_dict_images = [row_dict_images]
                 images = [process_image(image) for image in row_dict_images]
 
                 # due to the image key is "image" instead of "images" in vllm, we need to use "image" here
@@ -296,7 +352,7 @@ class RLHFDataset(Dataset):
             truncation=self.truncation,
         )
 
-        if self.processor is not None and "Qwen2VLImageProcessor" in self.processor.image_processor.__class__.__name__:
+        if self.processor is not None and hasattr(self.processor, 'image_processor') and self.processor.image_processor is not None and "Qwen2VLImageProcessor" in self.processor.image_processor.__class__.__name__:
             # qwen-vl mrope
             if "Qwen3VLProcessor" in self.processor.__class__.__name__:
                 from verl.models.transformers.qwen3_vl import get_rope_index
@@ -315,7 +371,7 @@ class RLHFDataset(Dataset):
             text_position_ids = torch.ones((1, len(input_ids[0])), dtype=torch.long)
             text_position_ids[0, valid_mask] = torch.arange(valid_mask.sum().item())
             position_ids = [torch.cat((text_position_ids, vision_position_ids), dim=0)]  # (1, 4, seq_length)
-        elif self.processor is not None and "Glm4vImageProcessor" in self.processor.image_processor.__class__.__name__:
+        elif self.processor is not None and hasattr(self.processor, 'image_processor') and self.processor.image_processor is not None and "Glm4vImageProcessor" in self.processor.image_processor.__class__.__name__:
             from verl.models.transformers.glm4v import get_rope_index
 
             vision_position_ids = get_rope_index(
@@ -350,9 +406,11 @@ class RLHFDataset(Dataset):
                 raise RuntimeError(f"Prompt length {len(raw_prompt_ids)} is longer than {self.max_prompt_length}.")
 
         row_dict["raw_prompt_ids"] = raw_prompt_ids
+        # Store the formatted prompt string (needed for multimodal models like Molmo2)
+        row_dict["raw_prompt"] = raw_prompt
         # encode prompts without chat template
         if self.return_raw_chat:
-            row_dict["raw_prompt"] = messages
+            row_dict["raw_chat"] = messages
 
         # get prompts with chat template
         if self.return_full_prompt:

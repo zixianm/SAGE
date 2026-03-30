@@ -60,13 +60,17 @@ class SAGE_RLDataset(RLHFDataset):
             raw_inputs = {}
 
             images = None
-            if self.image_key in row_dict:
-                images = [process_image(image) for image in row_dict.pop(self.image_key)]
+            raw_image_val = row_dict.pop(self.image_key, None) if self.image_key in row_dict else None
+            if raw_image_val:
+                # raw_image_val can be a single path string or a list of images
+                if isinstance(raw_image_val, str):
+                    raw_image_val = [raw_image_val]
+                images = [process_image(image) for image in raw_image_val]
                 multi_modal_data["image"] = images
 
             in_videos = None
             video_paths = None
-            if self.video_key in row_dict:
+            if self.video_key in row_dict and row_dict.get(self.video_key):
                 video_paths = [os.path.join(VIDEO_DIR, row_dict.get(self.video_key) + ".mp4")]
                 if IS_MOLMO2:
                     def _create_video_dict(video_path):

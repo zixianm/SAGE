@@ -28,7 +28,10 @@ from vllm.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
 )
-from vllm.model_executor import SamplingMetadata
+try:
+    from vllm.model_executor import SamplingMetadata
+except ImportError:
+    from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.model_executor.layers.activation import MulAndSilu, SiluAndMul, get_act_fn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -66,6 +69,7 @@ from vllm.multimodal.processing import (
     BaseProcessingInfo,
     PromptReplacement,
     PromptUpdate,
+    PromptUpdateDetails,
 )
 from vllm.multimodal.profiling import BaseDummyInputsBuilder
 from vllm.sequence import IntermediateTensors
@@ -737,6 +741,8 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
                     continue
                 if is_pp_missing_parameter(name, self):
                     continue
+                if name not in params_dict and ".base_layer." in name:
+                    name = name.replace(".base_layer.", ".")
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
@@ -746,6 +752,8 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
                     continue
                 if is_pp_missing_parameter(name, self):
                     continue
+                if name not in params_dict and ".base_layer." in name:
+                    name = name.replace(".base_layer.", ".")
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
@@ -1168,7 +1176,8 @@ class Molmo2TextModel(nn.Module, SupportsQuant):
                 continue
             if is_pp_missing_parameter(name, self):
                 continue
-
+            if name not in params_dict and ".base_layer." in name:
+                name = name.replace(".base_layer.", ".")
             param = params_dict[name]
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             weight_loader(param, loaded_weight)
@@ -1920,9 +1929,14 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 [img_start_id] + joint_row * nrows + [img_end_id]
             )
             img_token_ids = extra_joint + joint
-            
-            return img_token_ids
-        
+
+            # Use select_token_id so that PlaceholderRange.is_embed only
+            # marks img_patch_id positions.  Vision encoder only produces
+            # embeddings for patch tokens, not for start/end/col tokens.
+            return PromptUpdateDetails.select_token_id(
+                img_token_ids, embed_token_id=img_patch_id
+            )
+
         def get_video_replacement_molmo2(item_idx: int) -> list[int]:
             video = mm_items.get_items("video", MolmoVideoProcessorItems)
             if video is None:
@@ -1965,8 +1979,13 @@ class Molmo2MultiModalProcessor(BaseMultiModalProcessor[Molmo2ProcessingInfo]):
                 joint_row = [img_patch_id] * ncols + [img_col_id] * int(video_use_col_tokens)
                 joint = [start_id] + nrows * joint_row + [end_id]
                 img_token_ids += joint
-            
-            return img_token_ids
+
+            # Use select_token_id so that PlaceholderRange.is_embed only
+            # marks img_patch_id positions.  Vision encoder only produces
+            # embeddings for patch tokens, not for start/end/col/text tokens.
+            return PromptUpdateDetails.select_token_id(
+                img_token_ids, embed_token_id=img_patch_id
+            )
 
         return [
             PromptReplacement(
@@ -2107,8 +2126,13 @@ class ImageMolmo2MultiModalProcessor(BaseMultiModalProcessor[ImageMolmo2Processi
                 [img_start_id] + joint_row * nrows + [img_end_id]
             )
             img_token_ids = extra_joint + joint
-            
-            return img_token_ids
+
+            # Use select_token_id so that PlaceholderRange.is_embed only
+            # marks img_patch_id positions.  Vision encoder only produces
+            # embeddings for patch tokens, not for start/end/col tokens.
+            return PromptUpdateDetails.select_token_id(
+                img_token_ids, embed_token_id=img_patch_id
+            )
         return [
             PromptReplacement(
                 modality="image",
@@ -2259,8 +2283,13 @@ class VideoMolmo2MultiModalProcessor(BaseMultiModalProcessor[VideoMolmo2Processi
                 joint_row = [img_patch_id] * ncols + [img_col_id] * int(video_use_col_tokens)
                 joint = [start_id] + nrows * joint_row + [end_id]
                 img_token_ids += joint
-            
-            return img_token_ids
+
+            # Use select_token_id so that PlaceholderRange.is_embed only
+            # marks img_patch_id positions.  Vision encoder only produces
+            # embeddings for patch tokens, not for start/end/col/text tokens.
+            return PromptUpdateDetails.select_token_id(
+                img_token_ids, embed_token_id=img_patch_id
+            )
 
         return [
             PromptReplacement(
@@ -2348,7 +2377,7 @@ class Molmo2ForConditionalGeneration(
         )
         
         self.img_patch_id = config.image_patch_id
-        self.bi_directional_attn = config.bi_directional_attn
+        self.bi_directional_attn = getattr(config, 'bi_directional_attn', False)
         if envs.VLLM_USE_V1 and self.bi_directional_attn:
             logger.warning_once(
                 "Molmo2 has suboptimal results on V1 "
@@ -2679,12 +2708,11 @@ class Molmo2ForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: SamplingMetadata = None,
     ) -> torch.Tensor:
         logits = self.logits_processor(
             self.lm_head,
             hidden_states,
-            sampling_metadata,
         )
         return logits
 
@@ -2781,7 +2809,7 @@ class ImageMolmo2ForConditionalGeneration(
         self.image_end_token_id = config.image_end_token_id
         self.image_low_res_id = config.image_low_res_id
         self.image_col_id = config.image_col_id
-        self.bi_directional_attn = config.bi_directional_attn
+        self.bi_directional_attn = getattr(config, 'bi_directional_attn', False)
         if envs.VLLM_USE_V1 and self.bi_directional_attn:
             logger.warning_once(
                 "Molmo2 has suboptimal results on V1 "
@@ -3031,12 +3059,11 @@ class ImageMolmo2ForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: SamplingMetadata = None,
     ) -> torch.Tensor:
         logits = self.logits_processor(
             self.lm_head,
             hidden_states,
-            sampling_metadata,
         )
         return logits
 
@@ -3133,7 +3160,7 @@ class VideoMolmo2ForConditionalGeneration(
         self.image_end_token_id = config.image_end_token_id
         self.image_low_res_id = config.image_low_res_id
         self.image_col_id = config.image_col_id
-        self.bi_directional_attn = config.bi_directional_attn
+        self.bi_directional_attn = getattr(config, 'bi_directional_attn', False)
         if envs.VLLM_USE_V1 and self.bi_directional_attn:
             logger.warning_once(
                 "Molmo2 has suboptimal results on V1 "
@@ -3383,12 +3410,11 @@ class VideoMolmo2ForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: SamplingMetadata = None,
     ) -> torch.Tensor:
         logits = self.logits_processor(
             self.lm_head,
             hidden_states,
-            sampling_metadata,
         )
         return logits
 
