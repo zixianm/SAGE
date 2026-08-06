@@ -20,6 +20,9 @@ This trainer supports model-agonistic model initialization with huggingface
 
 import json
 import os
+import shutil
+import subprocess
+import sys
 import uuid
 from collections import defaultdict
 from copy import deepcopy
@@ -827,6 +830,67 @@ class RayPPOTrainer:
         )
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
+
+        self._archive_hf_checkpoint(actor_local_path)
+
+    def _archive_hf_checkpoint(self, actor_local_path):
+        """Keep a merged-HF copy of every trainer.archive_hf_every-th checkpoint.
+
+        Saving and archiving want different things. Resume wants FSDP shards plus optimizer
+        state, saved often (save_freq=20) so a preemption loses little, then pruned to a rolling
+        window by max_actor_ckpt_to_keep. Analysis wants weights only, kept forever, and only
+        every ~100 steps. Under the rolling window an intermediate checkpoint exists for about
+        keep*save_freq steps and is then gone, so mid-training evaluation is impossible after
+        the fact unless a copy is taken while it exists.
+
+        This runs inline at save time rather than from a watcher process: a watcher races that
+        deletion window and is itself something that can die. The merged copy is ~6x smaller
+        than the FSDP one (9.1 GB vs 55 GB for Molmo2-4B), so archiving every 100 steps costs
+        less than the rolling window it survives.
+
+        Failure here must never fail training; the checkpoint that matters for resume is already
+        on disk by this point.
+        """
+        every = self.config.trainer.get("archive_hf_every", 0)
+        if not every or self.global_steps % every != 0:
+            return
+        archive_dir = self.config.trainer.get("archive_hf_dir", None) or os.path.join(
+            self.config.trainer.default_local_dir, "hf_archive"
+        )
+        run = os.path.basename(os.path.normpath(self.config.trainer.default_local_dir))
+        dst = os.path.join(archive_dir, f"{run}_step{self.global_steps}_hf")
+        if os.path.isdir(dst):
+            return
+        # the merge script is project-specific (it patches the model's auto-class), so it is
+        # named explicitly rather than derived from the output path
+        merger = self.config.trainer.get("archive_hf_merger", None)
+        if not merger or not os.path.isfile(merger):
+            print(f"[archive_hf] trainer.archive_hf_merger not set or missing ({merger}); "
+                  f"skipping archive of step {self.global_steps}", flush=True)
+            return
+        # merge into .tmp then rename: an interrupted merge must not leave a partial directory
+        # that later looks archived and silently hides a missing step
+        tmp = dst + ".tmp"
+        os.makedirs(archive_dir, exist_ok=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+        print(f"[archive_hf] merging step {self.global_steps} -> {dst}", flush=True)
+        try:
+            # a subprocess so a merge OOM or a stray import cannot take the trainer down with it
+            subprocess.run([sys.executable, merger, actor_local_path, tmp], check=True)
+            hf_src = os.path.join(actor_local_path, "huggingface")
+            if os.path.isdir(hf_src):
+                for f in os.listdir(hf_src):
+                    d = os.path.join(tmp, f)
+                    if not os.path.exists(d):
+                        shutil.copy2(os.path.join(hf_src, f), d)
+            if not os.path.isfile(os.path.join(tmp, "config.json")):
+                raise RuntimeError("merge produced no config.json")
+            os.replace(tmp, dst)
+            print(f"[archive_hf] archived step {self.global_steps}", flush=True)
+        except Exception as e:  # noqa: BLE001 - archiving is best-effort by design
+            shutil.rmtree(tmp, ignore_errors=True)
+            print(f"[archive_hf] FAILED step {self.global_steps}: {type(e).__name__}: {e}",
+                  flush=True)
 
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
